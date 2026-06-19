@@ -1,0 +1,35 @@
+## .gitignore for 626-mod-plugins (.NET)
+
+# Build outputs
+bin/
+obj/
+
+# Visual Studio user files
+*.user
+.vs/
+
+# Rider
+.idea/
+
+# NuGet
+*.nupkg
+*.snupkg
+project.lock.json
+project.nuget.cache
+.nuget/
+
+# Test results
+TestResults/
+
+# Publish output
+dist/
+publish/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Secrets (never commit)
+*.secret
+.env
+appsettings.*.local.json
