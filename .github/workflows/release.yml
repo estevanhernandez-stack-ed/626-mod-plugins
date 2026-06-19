@@ -1,0 +1,112 @@
+name: Sign and publish Nexus plugin
+
+on:
+  push:
+    tags:
+      - 'nexus-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Plugin version (e.g. 0.8.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            RAW="${{ github.ref_name }}"
+            VERSION="${RAW#nexus-v}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+          fi
+          # Validate semver-ish: digits and dots only (e.g. 0.8.0 or 0.8.0.1)
+          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            echo "Invalid version format: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=nexus-v${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run plugin tests
+        run: >
+          dotnet test
+          tests/ModManager.Plugin.Nexus.Tests/ModManager.Plugin.Nexus.Tests.csproj
+          -c Release
+          --logger "console;verbosity=normal"
+
+      - name: Build plugin (Release)
+        run: >
+          dotnet build
+          src/ModManager.Plugin.Nexus/ModManager.Plugin.Nexus.csproj
+          -c Release
+
+      - name: Stage release artifacts
+        run: |
+          mkdir -p staging
+          cp src/ModManager.Plugin.Nexus/bin/Release/net10.0/ModManager.Plugin.Nexus.dll \
+             staging/ModManager.Plugin.Nexus.dll
+
+      - name: Sign plugin dll
+        env:
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
+        run: >
+          dotnet run --project tools/PluginSign --
+          staging/ModManager.Plugin.Nexus.dll
+          staging/ModManager.Plugin.Nexus.dll.sig
+
+      - name: Compute dll SHA-256
+        id: sha
+        run: |
+          SHA=$(sha256sum staging/ModManager.Plugin.Nexus.dll | awk '{print $1}')
+          echo "dll_sha256=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Write plugins.json
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          SHA="${{ steps.sha.outputs.dll_sha256 }}"
+          TAG="${{ steps.ver.outputs.tag }}"
+          BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          cat > staging/plugins.json <<EOF
+          { "schemaVersion": 1, "plugins": [ { "id": "nexus", "displayName": "Nexus Mods", "version": "${VERSION}", "minBinaryVersion": "0.8.0", "downloadUrl": "${BASE}/ModManager.Plugin.Nexus.dll", "sigUrl": "${BASE}/ModManager.Plugin.Nexus.dll.sig", "sha256": "${SHA}" } ] }
+          EOF
+          # Compact to a single line (no trailing whitespace or newlines) so the signed bytes are stable.
+          python3 -c "import json,sys; d=json.load(open('staging/plugins.json')); open('staging/plugins.json','w').write(json.dumps(d,separators=(',',':')))"
+
+      - name: Sign plugins.json
+        env:
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
+        run: >
+          dotnet run --project tools/PluginSign --
+          staging/plugins.json
+          staging/plugins.json.sig
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VERSION="${{ steps.ver.outputs.version }}"
+          gh release create "${TAG}" \
+            --title "Nexus plugin ${VERSION}" \
+            --notes "Nexus Mods plugin ${VERSION} — built against ModManager.Plugins.Abstractions 0.8.0." \
+            --latest \
+            staging/ModManager.Plugin.Nexus.dll \
+            staging/ModManager.Plugin.Nexus.dll.sig \
+            staging/plugins.json \
+            staging/plugins.json.sig
