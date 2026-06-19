@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Loaded by the launcher host from a signed dll on disk; references ONLY the Abstractions
+       contract package (+ BCL) — never ModManager.Core. -->
+  <ItemGroup>
+    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.8.0" />
+  </ItemGroup>
+</Project>
