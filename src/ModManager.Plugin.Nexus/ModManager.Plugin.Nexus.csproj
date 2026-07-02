@@ -2,6 +2,9 @@
   <!-- Loaded by the launcher host from a signed dll on disk; references ONLY the Abstractions
        contract package (+ BCL) — never ModManager.Core. -->
   <ItemGroup>
-    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.8.0" />
+    <!-- 0.10.0 carries IModTextSearch/SourceSearchHit (the loose-root-mods launcher release).
+         Published by the launcher release pipeline; until that release ships, restore needs a local
+         pack of the contract (see the PR body). -->
+    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.10.0" />
   </ItemGroup>
 </Project>
