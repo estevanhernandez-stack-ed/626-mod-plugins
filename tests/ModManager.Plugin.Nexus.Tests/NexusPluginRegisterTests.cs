@@ -36,4 +36,17 @@ public class NexusPluginRegisterTests
         Assert.Equal("1.4.2", stub.Calls[0].AppVersion);
         Assert.Equal("626-mod-launcher", stub.Calls[0].AppName);
     }
+
+    [Fact]
+    public void Registered_source_exposes_the_text_search_capability()
+    {
+        // The host feature-detects IModTextSearch with a type check on the REGISTERED source — this
+        // is the exact check the launcher runs, so it must hold on what Register hands over.
+        var stub = new StubHandler(HttpStatusCode.OK, "{}");
+        var host = new FakeHost(new HttpClient(stub), appVersion: "1.0.0");
+
+        new NexusPlugin().Register(host);
+
+        Assert.IsAssignableFrom<IModTextSearch>(host.Registered);
+    }
 }

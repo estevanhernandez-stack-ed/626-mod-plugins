@@ -6,7 +6,7 @@ Signed, off-Store plugins for the [626 Mod Launcher](https://github.com/estevanh
 
 | Plugin | Description |
 |---|---|
-| `ModManager.Plugin.Nexus` | Nexus Mods integration — identify, metadata, update-check, endorse/abstain, bulk endorsement sync. References only `ModManager.Plugins.Abstractions` + the BCL. |
+| `ModManager.Plugin.Nexus` | Nexus Mods integration — identify, metadata, update-check, endorse/abstain, bulk endorsement sync, name search (GraphQL v2, for loose-mod identify). References only `ModManager.Plugins.Abstractions` + the BCL. |
 
 ## How a release works
 

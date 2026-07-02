@@ -19,7 +19,7 @@ namespace ModManager.Plugin.Nexus;
 /// <para>Operating law #2: the API key is NEVER stored. It is read per call from the host-provided
 /// getter (<c>host.GetCredential("nexus")</c>), attached to that one request, and discarded.</para>
 /// </summary>
-public sealed class NexusModSource : IModSource
+public sealed class NexusModSource : IModSource, IModTextSearch
 {
     /// <summary>The Nexus v1 API base. Same host Core's <c>NexusRequests.Base</c> targets.</summary>
     private const string Base = "https://api.nexusmods.com";
@@ -348,6 +348,85 @@ public sealed class NexusModSource : IModSource
             list.Add(new SourceUpdateEntry(modId.Value, Long(el, "latest_file_update") ?? 0L));
         }
         return list;
+    }
+
+    /// <summary>
+    /// The GraphQL v2 text-search document (verified live against the real endpoint, 2026-07-01 —
+    /// see the task-4 report). Variables form so the user-typed query and the domain ride as JSON
+    /// values, never spliced into the document. WILDCARD on <c>name</c> matches substrings/phrases
+    /// (a query like "Zipliner 1" still finds "Zipliner 1.9.0 — ..." because the digit appears in
+    /// the name; a token absent from every name degrades to zero nodes, never an error).
+    /// </summary>
+    private const string SearchQuery =
+        "query Search($name: String!, $domain: String!) { mods(filter: { name: { value: $name, op: WILDCARD }, gameDomainName: { value: $domain, op: EQUALS } }, count: 10) { nodes { modId name summary author endorsements game { domainName } } } }";
+
+    /// <summary>
+    /// Name search for a game domain: <c>POST /v2/graphql</c> with the verified <see cref="SearchQuery"/>
+    /// document (the GraphQL v2 API — the v1 REST surface has no text search). Works unauthenticated,
+    /// but the request rides the same <see cref="SendAsync"/> pattern as every other call, so the
+    /// per-call apikey + Nexus-ToS identity headers attach when present.
+    ///
+    /// <para>Read-path law: best-effort, NEVER throws. Offline / timeout / non-2xx / GraphQL
+    /// <c>errors</c> body / malformed JSON / empty nodes all yield an empty list — a failed search
+    /// must never sink the identify pass it feeds (mirrors <see cref="GetCategoriesAsync"/>).</para>
+    ///
+    /// <para>Mapping: <c>modId</c> + <c>name</c> are required per node (shape guards SKIP, never
+    /// abort); <c>author</c> is the flat credit string; the hit's domain prefers the response's
+    /// <c>game.domainName</c> and falls back to the requested domain; the page URL is derived as
+    /// <c>https://www.nexusmods.com/{domain}/mods/{modId}</c> (same construction as
+    /// <see cref="MapMod"/> — the v2 schema exposes no page-url field).</para>
+    /// </summary>
+    public async Task<IReadOnlyList<SourceSearchHit>> SearchAsync(string gameDomain, string query)
+    {
+        try
+        {
+            var body = JsonSerializer.Serialize(new
+            {
+                query = SearchQuery,
+                variables = new { name = query, domain = gameDomain },
+            });
+
+            using var res = await SendAsync(HttpMethod.Post, $"{Base}/v2/graphql", body);
+            if (!res.IsSuccessStatusCode) return Array.Empty<SourceSearchHit>();
+
+            using var doc = await ParseAsync(res);
+            var root = doc.RootElement;
+            // GraphQL failures come back as 200 + { "errors": [...] } with data null/absent — the
+            // shape walk below treats any missing link as "no hits" rather than an error.
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
+                || !data.TryGetProperty("mods", out var mods) || mods.ValueKind != JsonValueKind.Object
+                || !mods.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+                return Array.Empty<SourceSearchHit>();
+
+            var hits = new List<SourceSearchHit>();
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.ValueKind != JsonValueKind.Object) continue;
+                var modId = Int(node, "modId");
+                var name = Str(node, "name");
+                if (modId is null || name is null) continue; // per-node guards SKIP, never abort
+
+                string? domain = null;
+                if (node.TryGetProperty("game", out var game) && game.ValueKind == JsonValueKind.Object)
+                    domain = Str(game, "domainName");
+                domain ??= gameDomain;
+
+                hits.Add(new SourceSearchHit(
+                    GameDomain: domain,
+                    ModId: modId.Value,
+                    Name: name,
+                    Author: Str(node, "author"),
+                    Summary: Str(node, "summary"),
+                    EndorsementCount: Int(node, "endorsements"),
+                    Url: $"https://www.nexusmods.com/{domain}/mods/{modId.Value}"));
+            }
+            return hits;
+        }
+        catch (HttpRequestException) { /* offline / DNS / TLS — search is best-effort */ }
+        catch (JsonException) { /* malformed response body */ }
+        catch (OperationCanceledException) { /* HttpClient timeout / cancellation (TaskCanceledException derives from this) */ }
+        return Array.Empty<SourceSearchHit>();
     }
 
     /// <summary>
