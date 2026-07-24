@@ -18,6 +18,10 @@ project.lock.json
 project.nuget.cache
 .nuget/
 
+# Dev-only local package source (see nuget.config's local-oauth-dev source) — never committed; each
+# dev packs their own Abstractions prerelease locally until the real version publishes to nuget.org.
+local-nuget/
+
 # Test results
 TestResults/
 

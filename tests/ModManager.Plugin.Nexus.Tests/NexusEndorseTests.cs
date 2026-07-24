@@ -132,7 +132,7 @@ public class NexusEndorseTests
     public async Task SetEndorsedAsync_network_failure_degrades_to_refusal_no_throw()
     {
         var src = new ModManager.Plugin.Nexus.NexusModSource(
-            new HttpClient(new ThrowingHandler()), () => "K", "0.3.0");
+            new LegacyStubHost(new ThrowingHandler(), "K", "0.3.0"));
 
         var result = await src.SetEndorsedAsync(Ref, endorsed: true);
 

@@ -2,9 +2,11 @@
   <!-- Loaded by the launcher host from a signed dll on disk; references ONLY the Abstractions
        contract package (+ BCL) — never ModManager.Core. -->
   <ItemGroup>
-    <!-- 0.10.0 carries IModTextSearch/SourceSearchHit (the loose-root-mods launcher release).
-         Published by the launcher release pipeline; until that release ships, restore needs a local
-         pack of the contract (see the PR body). -->
-    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.10.0" />
+    <!-- 0.11.0 carries IAuthorizedSend (host-authorized transport — the plugin never touches a
+         credential; the host sends the request with the OAuth bearer attached). Published by the
+         launcher release pipeline; until that release ships, restore needs a local pack of the
+         contract (dotnet pack ModManager.Plugins.Abstractions -p:Version=0.11.0 -o ./local-nuget,
+         see nuget.config's local-oauth-dev source). -->
+    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.11.0" />
   </ItemGroup>
 </Project>

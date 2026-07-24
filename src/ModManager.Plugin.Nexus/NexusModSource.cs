@@ -16,8 +16,13 @@ namespace ModManager.Plugin.Nexus;
 /// <c>NexusEndorse</c> (the reference implementation that stays in Core for the scan-time identify
 /// path until B2). This is a deliberate, temporary second Nexus code path.</para>
 ///
-/// <para>Operating law #2: the API key is NEVER stored. It is read per call from the host-provided
-/// getter (<c>host.GetCredential("nexus")</c>), attached to that one request, and discarded.</para>
+/// <para>Operating law #2: the plugin never touches a credential. Every request is sent through
+/// <see cref="IAuthorizedSend"/> when the host implements it (Abstractions 0.11.0+) — the plugin builds
+/// an unauthenticated <see cref="HttpRequestMessage"/> and the host attaches the OAuth bearer + sends it
+/// server-side; the plugin never reads or holds a token. For a pre-OAuth host that doesn't implement
+/// <see cref="IAuthorizedSend"/>, <see cref="SendAsync"/> falls back to the legacy per-call
+/// <c>host.GetCredential("nexus")</c> lookup, attached to that one request and discarded — same as
+/// before this migration.</para>
 /// </summary>
 public sealed class NexusModSource : IModSource, IModTextSearch
 {
@@ -30,8 +35,9 @@ public sealed class NexusModSource : IModSource, IModTextSearch
 
     private const int TooManyRequests = 429;
 
+    private readonly IPluginHostServices _host;
+    private readonly IAuthorizedSend? _authorized;
     private readonly HttpClient _http;
-    private readonly Func<string?> _getApiKey;
     private readonly string _appVersion;
 
     /// <summary>Per-domain category dictionary (category_id -> name), fetched once per game from the
@@ -41,16 +47,15 @@ public sealed class NexusModSource : IModSource, IModTextSearch
 
     private static readonly IReadOnlyDictionary<int, string> EmptyCategories = new Dictionary<int, string>();
 
-    /// <param name="http">The shared host <see cref="HttpClient"/>.</param>
-    /// <param name="getApiKey">Per-call key lookup against the host-owned on-machine store. Invoked on
-    /// every request; the result is attached to that request only and never retained.</param>
-    /// <param name="appVersion">The launcher version for the <c>Application-Version</c> ToS header
-    /// (falls back to a fixed default when unset).</param>
-    public NexusModSource(HttpClient http, Func<string?> getApiKey, string? appVersion = null)
+    /// <param name="host">The host services the launcher hands every plugin. <see cref="IAuthorizedSend"/>
+    /// is feature-detected via a type check (<c>host as IAuthorizedSend</c>) — present on OAuth-capable
+    /// hosts (0.11.0+), absent (falling back to legacy per-call <c>GetCredential</c>) on older ones.</param>
+    public NexusModSource(IPluginHostServices host)
     {
-        _http = http;
-        _getApiKey = getApiKey;
-        _appVersion = string.IsNullOrEmpty(appVersion) ? DefaultAppVersion : appVersion;
+        _host = host;
+        _authorized = host as IAuthorizedSend;
+        _http = host.HttpClient;
+        _appVersion = string.IsNullOrEmpty(host.AppVersion) ? DefaultAppVersion : host.AppVersion;
     }
 
     public string Id => "nexus";
@@ -453,23 +458,40 @@ public sealed class NexusModSource : IModSource, IModTextSearch
     };
 
     /// <summary>
-    /// Build + send one request with the Nexus-ToS headers and the per-call API key. The key is read
-    /// fresh from the host getter on every call and attached to this request only (operating law #2 —
-    /// never stored). When <paramref name="body"/> is set it rides as <c>application/json</c> content.
+    /// Build + send one request. When the host implements <see cref="IAuthorizedSend"/> (0.11.0+), the
+    /// plugin builds an UNAUTHENTICATED request and hands it to <c>host.SendAuthorizedAsync</c> — the
+    /// host clones it, stamps the OAuth bearer + Nexus-ToS identity headers server-side, and sends. The
+    /// plugin never sees a token (operating law #2). Do NOT rely on the returned response's
+    /// <c>RequestMessage</c> — the host nulls it.
+    ///
+    /// <para>Legacy fallback: a pre-OAuth host that isn't <see cref="IAuthorizedSend"/> gets the old
+    /// behavior — the Nexus-ToS identity headers plus a per-call <c>host.GetCredential("nexus")</c> read,
+    /// attached to this request only and never retained.</para>
+    ///
+    /// <para>When <paramref name="body"/> is set it rides as <c>application/json</c> content, on either
+    /// path.</para>
     /// </summary>
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, string? body = null)
     {
-        using var msg = new HttpRequestMessage(method, url);
+        var msg = new HttpRequestMessage(method, url);
         msg.Headers.TryAddWithoutValidation("Accept", "application/json");
-        msg.Headers.TryAddWithoutValidation("Application-Name", ApplicationName);
-        msg.Headers.TryAddWithoutValidation("Application-Version", _appVersion);
-
-        var apiKey = _getApiKey();
-        if (!string.IsNullOrEmpty(apiKey))
-            msg.Headers.TryAddWithoutValidation("apikey", apiKey);
-
         if (body is not null)
             msg.Content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        if (_authorized is not null)
+            // Host owns auth: it clones the request, stamps the OAuth bearer + Application-Name/Version,
+            // and sends. The plugin builds an UNAUTHENTICATED request and never sees a token.
+            return await _authorized.SendAuthorizedAsync(msg, "nexus");
+
+        // Legacy fallback: pre-OAuth host that isn't IAuthorizedSend — stamp ToS headers + the api key
+        // ourselves, exactly like before this migration.
+        msg.Headers.TryAddWithoutValidation("Application-Name", ApplicationName);
+        msg.Headers.TryAddWithoutValidation("Application-Version", _appVersion);
+#pragma warning disable CS0618 // Documented legacy path for hosts that predate IAuthorizedSend; GetCredential returns null under OAuth hosts.
+        var legacyKey = _host.GetCredential("nexus");
+#pragma warning restore CS0618
+        if (!string.IsNullOrEmpty(legacyKey))
+            msg.Headers.TryAddWithoutValidation("apikey", legacyKey);
 
         return await _http.SendAsync(msg);
     }
