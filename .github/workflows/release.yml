@@ -83,7 +83,7 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
           cat > staging/plugins.json <<EOF
-          { "schemaVersion": 1, "plugins": [ { "id": "nexus", "displayName": "Nexus Mods", "version": "${VERSION}", "minBinaryVersion": "0.10.0", "downloadUrl": "${BASE}/ModManager.Plugin.Nexus.dll", "sigUrl": "${BASE}/ModManager.Plugin.Nexus.dll.sig", "sha256": "${SHA}" } ] }
+          { "schemaVersion": 1, "plugins": [ { "id": "nexus", "displayName": "Nexus Mods", "version": "${VERSION}", "minBinaryVersion": "0.11.0", "downloadUrl": "${BASE}/ModManager.Plugin.Nexus.dll", "sigUrl": "${BASE}/ModManager.Plugin.Nexus.dll.sig", "sha256": "${SHA}" } ] }
           EOF
           # Compact to a single line (no trailing whitespace or newlines) so the signed bytes are stable.
           python3 -c "import json,sys; d=json.load(open('staging/plugins.json')); open('staging/plugins.json','w').write(json.dumps(d,separators=(',',':')))"
@@ -104,7 +104,7 @@ jobs:
           VERSION="${{ steps.ver.outputs.version }}"
           gh release create "${TAG}" \
             --title "Nexus plugin ${VERSION}" \
-            --notes "Nexus Mods plugin ${VERSION} — built against ModManager.Plugins.Abstractions 0.10.0 (adds IModTextSearch name search; requires launcher >= 0.10.0)." \
+            --notes "Nexus Mods plugin ${VERSION} — built against ModManager.Plugins.Abstractions 0.11.0 (host-authorized transport via IAuthorizedSend; the plugin no longer touches a credential; requires launcher >= 0.11.0)." \
             --latest \
             staging/ModManager.Plugin.Nexus.dll \
             staging/ModManager.Plugin.Nexus.dll.sig \

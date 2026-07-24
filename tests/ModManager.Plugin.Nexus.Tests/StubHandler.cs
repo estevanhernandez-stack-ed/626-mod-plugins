@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using ModManager.Plugins.Abstractions;
 
 namespace ModManager.Plugin.Nexus.Tests;
 
@@ -43,7 +44,25 @@ internal sealed class StubHandler : HttpMessageHandler
         => req.Headers.TryGetValues(name, out var v) ? string.Join(",", v) : null;
 
     /// <summary>Build a <c>NexusModSource</c> over this handler with a fixed key + app version, so request
-    /// assertions can pin the exact <c>apikey</c> / <c>Application-Version</c> headers.</summary>
+    /// assertions can pin the exact <c>apikey</c> / <c>Application-Version</c> headers. Wraps a
+    /// <see cref="LegacyStubHost"/> (NOT <see cref="IAuthorizedSend"/>), exercising the legacy per-call
+    /// transport — the source's authorized-send path is covered separately in
+    /// <c>NexusAuthorizedSendTests</c>.</summary>
     public ModManager.Plugin.Nexus.NexusModSource Source(string? apiKey = "K", string? appVersion = "0.3.0")
-        => new(new HttpClient(this), () => apiKey, appVersion);
+        => new(new LegacyStubHost(this, apiKey, appVersion));
+}
+
+/// <summary>Minimal <see cref="IPluginHostServices"/> shim over any <see cref="HttpMessageHandler"/>.
+/// Deliberately does NOT implement <see cref="IAuthorizedSend"/>, so <c>NexusModSource</c> takes the
+/// legacy fallback transport path (stamps the ToS headers + the api key itself) — the pre-OAuth-host
+/// path every test in this suite exercised before Task 12, still available for tests that build a
+/// <c>NexusModSource</c> over a bespoke handler (not <see cref="StubHandler"/> itself).</summary>
+internal sealed class LegacyStubHost(HttpMessageHandler handler, string? apiKey, string? appVersion) : IPluginHostServices
+{
+    public void AddModSource(IModSource source) { }
+#pragma warning disable CS0618 // GetCredential is obsolete under OAuth hosts; this fixture models a pre-OAuth host on purpose.
+    public string? GetCredential(string key) => apiKey;
+#pragma warning restore CS0618
+    public HttpClient HttpClient { get; } = new(handler);
+    public string AppVersion => appVersion!;
 }

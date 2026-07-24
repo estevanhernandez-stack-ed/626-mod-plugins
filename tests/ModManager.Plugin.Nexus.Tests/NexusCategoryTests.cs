@@ -86,7 +86,7 @@ public class NexusCategoryTests
     public async Task A_game_info_timeout_leaves_category_null_and_does_not_throw()
     {
         var handler = new GameInfoTimeoutHandler("""{ "mod_id": 1, "name": "Cool Mod", "category_id": 7 }""");
-        var src = new ModManager.Plugin.Nexus.NexusModSource(new HttpClient(handler), () => "K", "0.3.0");
+        var src = new ModManager.Plugin.Nexus.NexusModSource(new LegacyStubHost(handler, "K", "0.3.0"));
 
         var meta = await src.FetchMetadataAsync(Ref); // must not throw despite the game-info timeout
 
