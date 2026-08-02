@@ -552,6 +552,90 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
         return hits;
     }
 
+    /// <summary>Test seam for <see cref="MapBrowsePage"/> (the mapper is pure; this keeps the test from
+    /// needing HTTP) — used by Task 4's <c>BrowseCatalogAsync</c> implementation.</summary>
+    internal static CatalogPage MapBrowsePageForTests(JsonElement root, string gameDomain)
+        => MapBrowsePage(root, gameDomain);
+
+    /// <summary>
+    /// Map a Phase 1 browse response (<c>{ data: { mods: { totalCount, facetsData, nodes } } }</c>) onto a
+    /// <see cref="CatalogPage"/>. Defensive at every level — mirrors <see cref="MapSearchNodes"/>'s shape-guard
+    /// style: a missing/renamed/wrong-kind field anywhere yields an empty page or a null property, NEVER a
+    /// throw (read-path law). Categories come ONLY from <c>facetsData.categoryName</c> (a name-&gt;count map) —
+    /// the only correct mod-category source (the root <c>categories(gameId:)</c> query returns COLLECTION
+    /// categories, live-verified 2026-08-02) — ordered by count descending so the filter dropdown leads with
+    /// the biggest buckets. <c>viewer*</c> fields are read via <see cref="BoolN"/> so an explicit
+    /// <c>null</c> (unauthenticated / unknown) is preserved rather than coerced to <c>false</c>.
+    /// </summary>
+    private static CatalogPage MapBrowsePage(JsonElement root, string gameDomain)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty("mods", out var mods) || mods.ValueKind != JsonValueKind.Object)
+            return CatalogPage.Empty;
+
+        var total = mods.TryGetProperty("totalCount", out var tc) && tc.ValueKind == JsonValueKind.Number
+            ? tc.GetInt32() : 0;
+
+        var categories = new List<CatalogCategory>();
+        if (mods.TryGetProperty("facetsData", out var facets) && facets.ValueKind == JsonValueKind.Object
+            && facets.TryGetProperty("categoryName", out var cats) && cats.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var c in cats.EnumerateObject())
+                if (c.Value.ValueKind == JsonValueKind.Number)
+                    categories.Add(new CatalogCategory(c.Name, c.Value.GetInt32()));
+            categories.Sort((a, b) => b.Count.CompareTo(a.Count));
+        }
+
+        var hits = new List<SourceSearchHit>();
+        if (mods.TryGetProperty("nodes", out var nodes) && nodes.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.ValueKind != JsonValueKind.Object) continue;
+                var modId = Int(node, "modId");
+                var name = Str(node, "name");
+                if (modId is null || name is null) continue; // per-node guards SKIP, never abort
+
+                string? domain = null;
+                if (node.TryGetProperty("game", out var game) && game.ValueKind == JsonValueKind.Object)
+                    domain = Str(game, "domainName");
+                domain ??= gameDomain;
+
+                string? category = null;
+                if (node.TryGetProperty("modCategory", out var mc) && mc.ValueKind == JsonValueKind.Object)
+                    category = Str(mc, "name");
+
+                hits.Add(new SourceSearchHit(
+                    GameDomain: domain,
+                    ModId: modId.Value,
+                    Name: name,
+                    Author: Str(node, "author"),
+                    Summary: Str(node, "summary"),
+                    EndorsementCount: Int(node, "endorsements"),
+                    Url: $"https://www.nexusmods.com/{domain}/mods/{modId.Value}")
+                {
+                    ThumbnailUrl = Str(node, "thumbnailUrl"),
+                    Category = category,
+                    Version = Str(node, "version"),
+                    DownloadCount = Int(node, "downloads"),
+                    UpdatedAt = Date(node, "updatedAt"),
+                    ViewerDownloaded = BoolN(node, "viewerDownloaded"),
+                    ViewerEndorsed = BoolN(node, "viewerEndorsed"),
+                    ViewerUpdateAvailable = BoolN(node, "viewerUpdateAvailable"),
+                    ViewerTracked = BoolN(node, "viewerTracked"),
+                });
+            }
+        }
+
+        return new CatalogPage(hits, total, categories);
+    }
+
+    /// <summary>Parse an ISO-8601 date/time string property; missing, wrong-kind, or unparsable all yield
+    /// null rather than throw (no existing date helper in this file to reuse).</summary>
+    private static DateTimeOffset? Date(JsonElement obj, string name)
+        => Str(obj, name) is { } s && DateTimeOffset.TryParse(s, out var d) ? d : null;
+
     /// <summary>
     /// The rate-limit signal for the bulk read path: an HTTP 429 throws
     /// <see cref="SourceRateLimitException"/> so a sweep stops and reports partial progress (the write

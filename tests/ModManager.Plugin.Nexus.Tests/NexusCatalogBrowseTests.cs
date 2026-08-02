@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ModManager.Plugins.Abstractions;
 
 namespace ModManager.Plugin.Nexus.Tests;
@@ -103,5 +104,91 @@ public class CatalogQueryBuilderTests
         var doc = Doc(new CatalogQuery("palworld", Text: "   "));
         Assert.DoesNotContain("name: { value:", doc);
         Assert.Contains("sort: [{ endorsements: { direction: DESC } }]", doc); // falls back to the listing
+    }
+}
+
+// Response-mapping tests for the Phase 1 browse document -> CatalogPage. The JSON shapes below are the
+// live-verified 2026-08-02 response fields (see the plan's "Live-verified GraphQL facts"). Read-path law:
+// a missing/renamed/null field at ANY level must degrade to a null property or empty page, never throw.
+public class CatalogPageMappingTests
+{
+    // A representative response in the exact live shape (field names verified 2026-08-02).
+    private const string Json = """
+    { "data": { "mods": {
+        "totalCount": 2727,
+        "facetsData": { "categoryName": { "Gameplay": 1238, "Pals": 359, "Visuals": 239 } },
+        "nodes": [
+          { "modId": 577, "name": "MapUnlocker", "summary": "Unlocks the map.", "author": "W1ns",
+            "endorsements": 8930, "downloads": 500000, "version": "1.2", "fileSize": 1024,
+            "updatedAt": "2026-01-22T10:04:07Z",
+            "thumbnailUrl": "https://staticdelivery.nexusmods.com/mods/6063/images/thumbnails/x.png",
+            "modCategory": { "name": "Gameplay" }, "game": { "domainName": "palworld" },
+            "viewerDownloaded": true, "viewerEndorsed": false,
+            "viewerUpdateAvailable": true, "viewerTracked": false }
+        ] } } }
+    """;
+
+    private static CatalogPage Map(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return NexusModSource.MapBrowsePageForTests(doc.RootElement, "palworld");
+    }
+
+    [Fact]
+    public void Maps_total_count_and_categories_from_facets()
+    {
+        var page = Map(Json);
+        Assert.Equal(2727, page.TotalCount);
+        Assert.Equal(3, page.Categories.Count);
+        // Ordered by count descending so the filter dropdown leads with the biggest buckets.
+        Assert.Equal("Gameplay", page.Categories[0].Name);
+        Assert.Equal(1238, page.Categories[0].Count);
+    }
+
+    [Fact]
+    public void Maps_card_fields_and_viewer_state()
+    {
+        var hit = Assert.Single(Map(Json).Hits);
+        Assert.Equal(577, hit.ModId);
+        Assert.Equal("MapUnlocker", hit.Name);
+        Assert.Equal(8930, hit.EndorsementCount);
+        Assert.Equal(500000, hit.DownloadCount);
+        Assert.Equal("1.2", hit.Version);
+        Assert.Equal("Gameplay", hit.Category);
+        Assert.StartsWith("https://staticdelivery.nexusmods.com/", hit.ThumbnailUrl);
+        Assert.Equal(2026, hit.UpdatedAt!.Value.Year);
+        Assert.True(hit.ViewerDownloaded);
+        Assert.False(hit.ViewerEndorsed);
+        Assert.True(hit.ViewerUpdateAvailable);
+    }
+
+    [Fact]
+    public void Builds_the_mod_url_from_domain_and_id()
+    {
+        Assert.Equal("https://www.nexusmods.com/palworld/mods/577", Assert.Single(Map(Json).Hits).Url);
+    }
+
+    [Fact]
+    public void Missing_or_null_fields_degrade_to_null_not_throw()
+    {
+        // Unauthenticated responses null the viewer fields; sparse mods omit optional fields entirely.
+        var sparse = """
+        { "data": { "mods": { "totalCount": 1, "nodes": [
+            { "modId": 5, "name": "Bare", "game": { "domainName": "palworld" },
+              "viewerDownloaded": null, "viewerEndorsed": null } ] } } }
+        """;
+        var hit = Assert.Single(Map(sparse).Hits);
+        Assert.Equal("Bare", hit.Name);
+        Assert.Null(hit.ThumbnailUrl);
+        Assert.Null(hit.ViewerDownloaded);
+        Assert.Null(hit.UpdatedAt);
+        Assert.Empty(Map(sparse).Categories); // no facetsData -> no categories, no throw
+    }
+
+    [Fact]
+    public void Malformed_shape_yields_an_empty_page()
+    {
+        Assert.Empty(Map("""{ "errors": [ { "message": "nope" } ] }""").Hits);
+        Assert.Equal(0, Map("""{ "data": { } }""").TotalCount);
     }
 }
