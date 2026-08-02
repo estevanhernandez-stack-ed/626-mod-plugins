@@ -452,6 +452,24 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
         "query Catalog($name: String!, $domain: String!) { mods(filter: { name: { value: $name, op: WILDCARD }, gameDomainName: { value: $domain, op: EQUALS }, adultContent: { value: false, op: EQUALS } }, count: 10) { nodes { modId name summary author endorsements game { domainName } } } }";
 
     /// <summary>
+    /// The default catalog LISTING document — used when Browse Nexus opens with NO search term, so the
+    /// catalog is populated on open instead of empty-until-you-type. Same server-side adult exclusion as
+    /// <see cref="CatalogQuery"/> but with NO name filter and ordered by endorsements DESC, so the game's
+    /// most-endorsed (proven/essential) mods surface first.
+    ///
+    /// <para>LIVE-VERIFIED against <c>api.nexusmods.com/v2/graphql</c> on 2026-08-02: introspection confirmed
+    /// <c>ModsSort.endorsements</c> is a <c>BaseSortValue { direction: SortDirection! }</c>, <c>SortDirection</c>
+    /// is <c>ASC | DESC</c>, and <c>mods(sort: [ModsSort!])</c> takes a list; running this document for
+    /// <c>palworld</c> returned nodes in descending endorsement order (MapUnlocker 8929, Pal Analyzer 7562,
+    /// Carry weight increase 6223, ...; totalCount 2725) with every node <c>adultContent=false</c>. Guessing
+    /// the sort field would be silently ignored (unsorted results), so the tokens are pinned by
+    /// <c>NexusCatalogTests</c>. Text search keeps <see cref="CatalogQuery"/> (relevance order) — only the
+    /// empty-query default view is endorsement-sorted.</para>
+    /// </summary>
+    private const string CatalogListingQuery =
+        "query CatalogListing($domain: String!) { mods(filter: { gameDomainName: { value: $domain, op: EQUALS }, adultContent: { value: false, op: EQUALS } }, sort: [{ endorsements: { direction: DESC } }], count: 20) { nodes { modId name summary author endorsements game { domainName } } } }";
+
+    /// <summary>
     /// Catalog browse for in-app discovery: <c>POST /v2/graphql</c> with the adult-excluded
     /// <see cref="CatalogQuery"/> document. Identical transport (<see cref="SendAsync"/>) and node→hit
     /// mapping (<see cref="MapSearchNodes"/>) to <see cref="SearchAsync"/> — the ONLY difference is the
@@ -467,11 +485,19 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
     {
         try
         {
-            var body = JsonSerializer.Serialize(new
-            {
-                query = CatalogQuery,
-                variables = new { name = query, domain = gameDomain },
-            });
+            // Blank query = the default catalog view: the game's most-endorsed mods (no name filter,
+            // endorsements DESC). A typed query uses the name-search document (relevance order).
+            var body = string.IsNullOrWhiteSpace(query)
+                ? JsonSerializer.Serialize(new
+                {
+                    query = CatalogListingQuery,
+                    variables = new { domain = gameDomain },
+                })
+                : JsonSerializer.Serialize(new
+                {
+                    query = CatalogQuery,
+                    variables = new { name = query, domain = gameDomain },
+                });
 
             using var res = await SendAsync(HttpMethod.Post, $"{Base}/v2/graphql", body);
             if (!res.IsSuccessStatusCode) return Array.Empty<SourceSearchHit>();
