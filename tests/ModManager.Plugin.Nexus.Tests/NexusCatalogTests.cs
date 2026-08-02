@@ -48,4 +48,36 @@ public class NexusCatalogTests
         // unfiltered (adult-included) results.
         Assert.Contains("adultContent: { value: false, op: EQUALS }", host.LastBody);
     }
+
+    [Fact]
+    public async Task SearchCatalog_blank_query_returns_endorsement_sorted_listing()
+    {
+        var host = new CaptureHost();
+        var src = new NexusModSource(host);
+        // Empty query = the default catalog view (open Browse Nexus, nothing typed yet).
+        _ = await ((IModCatalog)src).SearchCatalogAsync("palworld", "   ");
+        Assert.NotNull(host.LastBody);
+        // Live-verified sort tokens (2026-08-02): mods(sort: [ModsSort!]) with endorsements DESC. Asserting
+        // the whole fragment proves the listing is ordered by endorsements, not just that a sort exists — a
+        // guessed sort field the schema ignores would return an unsorted dump.
+        Assert.Contains("sort: [{ endorsements: { direction: DESC } }]", host.LastBody);
+        // Default view still excludes adult content server-side.
+        Assert.Contains("adultContent: { value: false, op: EQUALS }", host.LastBody);
+        // The default listing is domain-wide — no name filter narrows it.
+        Assert.DoesNotContain("name: { value:", host.LastBody);
+    }
+
+    [Fact]
+    public async Task SearchCatalog_text_query_uses_name_search_not_endorsement_sort()
+    {
+        var host = new CaptureHost();
+        var src = new NexusModSource(host);
+        _ = await ((IModCatalog)src).SearchCatalogAsync("palworld", "minimap");
+        Assert.NotNull(host.LastBody);
+        // A typed query narrows by name (relevance order) — it must NOT switch to the endorsement-sorted
+        // listing, or a specific search would be reordered by popularity and bury the exact match.
+        Assert.Contains("name: { value:", host.LastBody);
+        Assert.DoesNotContain("sort:", host.LastBody);
+        Assert.Contains("adultContent: { value: false, op: EQUALS }", host.LastBody);
+    }
 }
