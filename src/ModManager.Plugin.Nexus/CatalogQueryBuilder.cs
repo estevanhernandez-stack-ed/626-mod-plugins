@@ -50,14 +50,18 @@ internal static class CatalogQueryBuilder
 
         if (hasText)
         {
-            decls.Add("$name: String");
+            // NON-NULL ($name: String!) — the filter argument is String!, and a nullable variable is
+            // rejected with "Nullability mismatch on variable $name". Live-caught 2026-08-02: with
+            // `String` every text search failed server-side and (per the swallow-errors read-path law)
+            // surfaced as a silently empty result set. We only declare it when we have a value.
+            decls.Add("$name: String!");
             filters.Add("name: { value: $name, op: WILDCARD }");
             vars["name"] = query.Text!.Trim();
         }
 
         if (hasCategory)
         {
-            decls.Add("$category: String");
+            decls.Add("$category: String!"); // non-null, same reason as $name above
             filters.Add("categoryName: { value: $category, op: EQUALS }");
             vars["category"] = query.Category!.Trim();
         }

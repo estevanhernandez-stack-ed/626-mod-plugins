@@ -89,8 +89,12 @@ public class CatalogQueryBuilderTests
         Assert.DoesNotContain("$category:", noText);
 
         var withBoth = Doc(new CatalogQuery("palworld", Text: "x", Category: "Gameplay"));
-        Assert.Contains("$name: String", withBoth);
-        Assert.Contains("$category: String", withBoth);
+        // NON-NULL declarations. The filter arguments are String!, and Nexus rejects a nullable variable
+        // ("Nullability mismatch on variable $name"). That failure is invisible to a token-matching test
+        // and — per the swallow-errors read-path law — surfaces only as a silently EMPTY result set, so
+        // the bang is pinned here. Live-caught 2026-08-02 by executing the built document pre-release.
+        Assert.Contains("$name: String!", withBoth);
+        Assert.Contains("$category: String!", withBoth);
     }
 
     [Fact]
