@@ -24,7 +24,7 @@ namespace ModManager.Plugin.Nexus;
 /// <c>host.GetCredential("nexus")</c> lookup, attached to that one request and discarded — same as
 /// before this migration.</para>
 /// </summary>
-public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
+public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IModCatalogBrowse
 {
     /// <summary>The Nexus v1 API base. Same host Core's <c>NexusRequests.Base</c> targets.</summary>
     private const string Base = "https://api.nexusmods.com";
@@ -512,6 +512,40 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
     }
 
     /// <summary>
+    /// Phase 1 catalog browse: one GraphQL call carrying sort + optional category + paging + facets +
+    /// per-user <c>viewer*</c> state, built by <see cref="CatalogQueryBuilder.Build"/> and mapped by
+    /// <see cref="MapBrowsePage"/>. Routed through the SAME shared <see cref="SendAsync"/> transport as
+    /// every other call on this class — that is what makes the <c>viewer*</c> fields populate for the
+    /// signed-in user: when the host implements <see cref="IAuthorizedSend"/>, <see cref="SendAsync"/>
+    /// hands the request to the host, which stamps the OAuth bearer server-side before sending (the
+    /// plugin itself never sees or holds the token, per operating law #2 — same guarantee the endorse
+    /// flow already proved).
+    ///
+    /// <para>Read-path law: NEVER throws. Offline / non-2xx / GraphQL <c>errors</c> body / malformed JSON
+    /// / timeout all degrade to <see cref="CatalogPage.Empty"/> — a broken browse must never crash the
+    /// storefront view, only show it empty. Adult content is excluded server-side on every query
+    /// (<see cref="CatalogQueryBuilder"/> always emits the filter; this method never bypasses it).</para>
+    /// </summary>
+    public async Task<CatalogPage> BrowseCatalogAsync(CatalogQuery query)
+    {
+        try
+        {
+            var built = CatalogQueryBuilder.Build(query);
+            var body = JsonSerializer.Serialize(new { query = built.Document, variables = built.Variables });
+
+            using var res = await SendAsync(HttpMethod.Post, $"{Base}/v2/graphql", body);
+            if (!res.IsSuccessStatusCode) return CatalogPage.Empty;
+
+            using var doc = await ParseAsync(res);
+            return MapBrowsePage(doc.RootElement, query.GameDomain);
+        }
+        catch (HttpRequestException) { /* offline / DNS / TLS */ }
+        catch (JsonException) { /* malformed body */ }
+        catch (OperationCanceledException) { /* timeout / cancellation */ }
+        return CatalogPage.Empty;
+    }
+
+    /// <summary>
     /// Map a GraphQL v2 mods-search response root (<c>{ data: { mods: { nodes: [...] } } }</c>) onto the
     /// <see cref="SourceSearchHit"/> list. Shared by the catalog path; mirrors the inline walk in
     /// <see cref="SearchAsync"/> exactly (that inline copy is left byte-for-byte to keep the loose-identify
@@ -551,6 +585,93 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
         }
         return hits;
     }
+
+    /// <summary>Test seam for <see cref="MapBrowsePage"/> (the mapper is pure; this keeps the test from
+    /// needing HTTP) — used by Task 4's <c>BrowseCatalogAsync</c> implementation.</summary>
+    internal static CatalogPage MapBrowsePageForTests(JsonElement root, string gameDomain)
+        => MapBrowsePage(root, gameDomain);
+
+    /// <summary>
+    /// Map a Phase 1 browse response (<c>{ data: { mods: { totalCount, facetsData, nodes } } }</c>) onto a
+    /// <see cref="CatalogPage"/>. Defensive at every level — mirrors <see cref="MapSearchNodes"/>'s shape-guard
+    /// style: a missing/renamed/wrong-kind field anywhere yields an empty page or a null property, NEVER a
+    /// throw (read-path law). Categories come ONLY from <c>facetsData.categoryName</c> (a name-&gt;count map) —
+    /// the only correct mod-category source (the root <c>categories(gameId:)</c> query returns COLLECTION
+    /// categories, live-verified 2026-08-02) — ordered by count descending so the filter dropdown leads with
+    /// the biggest buckets. <c>viewer*</c> fields are read via <see cref="BoolN"/> so an explicit
+    /// <c>null</c> (unauthenticated / unknown) is preserved rather than coerced to <c>false</c>.
+    /// </summary>
+    private static CatalogPage MapBrowsePage(JsonElement root, string gameDomain)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty("mods", out var mods) || mods.ValueKind != JsonValueKind.Object)
+            return CatalogPage.Empty;
+
+        // TryGetInt32, not GetInt32: a JSON number that doesn't fit an Int32 (or isn't integral) throws
+        // FormatException, which is NOT in BrowseCatalogAsync's catch list — that would break the
+        // never-throws read-path law on a malformed/oversized response.
+        var total = mods.TryGetProperty("totalCount", out var tc) && tc.ValueKind == JsonValueKind.Number
+            && tc.TryGetInt32(out var totalValue) ? totalValue : 0;
+
+        var categories = new List<CatalogCategory>();
+        if (mods.TryGetProperty("facetsData", out var facets) && facets.ValueKind == JsonValueKind.Object
+            && facets.TryGetProperty("categoryName", out var cats) && cats.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var c in cats.EnumerateObject())
+                if (c.Value.ValueKind == JsonValueKind.Number && c.Value.TryGetInt32(out var count))
+                    categories.Add(new CatalogCategory(c.Name, count));
+            categories.Sort((a, b) => b.Count.CompareTo(a.Count));
+        }
+
+        var hits = new List<SourceSearchHit>();
+        if (mods.TryGetProperty("nodes", out var nodes) && nodes.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.ValueKind != JsonValueKind.Object) continue;
+                var modId = Int(node, "modId");
+                var name = Str(node, "name");
+                if (modId is null || name is null) continue; // per-node guards SKIP, never abort
+
+                string? domain = null;
+                if (node.TryGetProperty("game", out var game) && game.ValueKind == JsonValueKind.Object)
+                    domain = Str(game, "domainName");
+                domain ??= gameDomain;
+
+                string? category = null;
+                if (node.TryGetProperty("modCategory", out var mc) && mc.ValueKind == JsonValueKind.Object)
+                    category = Str(mc, "name");
+
+                hits.Add(new SourceSearchHit(
+                    GameDomain: domain,
+                    ModId: modId.Value,
+                    Name: name,
+                    Author: Str(node, "author"),
+                    Summary: Str(node, "summary"),
+                    EndorsementCount: Int(node, "endorsements"),
+                    Url: $"https://www.nexusmods.com/{domain}/mods/{modId.Value}")
+                {
+                    ThumbnailUrl = Str(node, "thumbnailUrl"),
+                    Category = category,
+                    Version = Str(node, "version"),
+                    DownloadCount = Int(node, "downloads"),
+                    UpdatedAt = Date(node, "updatedAt"),
+                    ViewerDownloaded = BoolN(node, "viewerDownloaded"),
+                    ViewerEndorsed = BoolN(node, "viewerEndorsed"),
+                    ViewerUpdateAvailable = BoolN(node, "viewerUpdateAvailable"),
+                    ViewerTracked = BoolN(node, "viewerTracked"),
+                });
+            }
+        }
+
+        return new CatalogPage(hits, total, categories);
+    }
+
+    /// <summary>Parse an ISO-8601 date/time string property; missing, wrong-kind, or unparsable all yield
+    /// null rather than throw (no existing date helper in this file to reuse).</summary>
+    private static DateTimeOffset? Date(JsonElement obj, string name)
+        => Str(obj, name) is { } s && DateTimeOffset.TryParse(s, out var d) ? d : null;
 
     /// <summary>
     /// The rate-limit signal for the bulk read path: an HTTP 429 throws
@@ -627,11 +748,17 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
     private static string? Str(JsonElement obj, string name)
         => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String ? Z(el.GetString()) : null;
 
+    // TryGet*, not Get*: a Number that doesn't fit the target type (or isn't integral) throws
+    // FormatException, and the read paths that call these only catch Http/Json/Cancellation — so an
+    // out-of-range count in a malformed response would escape as an unhandled exception. "Typed-wrong
+    // -> null" has to mean out-of-range too.
     private static int? Int(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number ? el.GetInt32() : null;
+        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number
+           && el.TryGetInt32(out var v) ? v : null;
 
     private static long? Long(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number ? el.GetInt64() : null;
+        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number
+           && el.TryGetInt64(out var v) ? v : null;
 
     private static bool? BoolN(JsonElement obj, string name)
         => obj.TryGetProperty(name, out var el)
