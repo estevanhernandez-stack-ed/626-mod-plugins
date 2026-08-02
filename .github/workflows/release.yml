@@ -83,7 +83,7 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
           cat > staging/plugins.json <<EOF
-          { "schemaVersion": 1, "plugins": [ { "id": "nexus", "displayName": "Nexus Mods", "version": "${VERSION}", "minBinaryVersion": "0.12.0", "downloadUrl": "${BASE}/ModManager.Plugin.Nexus.dll", "sigUrl": "${BASE}/ModManager.Plugin.Nexus.dll.sig", "sha256": "${SHA}" } ] }
+          { "schemaVersion": 1, "plugins": [ { "id": "nexus", "displayName": "Nexus Mods", "version": "${VERSION}", "minBinaryVersion": "0.13.0", "downloadUrl": "${BASE}/ModManager.Plugin.Nexus.dll", "sigUrl": "${BASE}/ModManager.Plugin.Nexus.dll.sig", "sha256": "${SHA}" } ] }
           EOF
           # Compact to a single line (no trailing whitespace or newlines) so the signed bytes are stable.
           python3 -c "import json,sys; d=json.load(open('staging/plugins.json')); open('staging/plugins.json','w').write(json.dumps(d,separators=(',',':')))"

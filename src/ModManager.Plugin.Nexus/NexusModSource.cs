@@ -24,7 +24,7 @@ namespace ModManager.Plugin.Nexus;
 /// <c>host.GetCredential("nexus")</c> lookup, attached to that one request and discarded — same as
 /// before this migration.</para>
 /// </summary>
-public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
+public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IModCatalogBrowse
 {
     /// <summary>The Nexus v1 API base. Same host Core's <c>NexusRequests.Base</c> targets.</summary>
     private const string Base = "https://api.nexusmods.com";
@@ -509,6 +509,40 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
         catch (JsonException) { /* malformed response body */ }
         catch (OperationCanceledException) { /* HttpClient timeout / cancellation (TaskCanceledException derives from this) */ }
         return Array.Empty<SourceSearchHit>();
+    }
+
+    /// <summary>
+    /// Phase 1 catalog browse: one GraphQL call carrying sort + optional category + paging + facets +
+    /// per-user <c>viewer*</c> state, built by <see cref="CatalogQueryBuilder.Build"/> and mapped by
+    /// <see cref="MapBrowsePage"/>. Routed through the SAME shared <see cref="SendAsync"/> transport as
+    /// every other call on this class — that is what makes the <c>viewer*</c> fields populate for the
+    /// signed-in user: when the host implements <see cref="IAuthorizedSend"/>, <see cref="SendAsync"/>
+    /// hands the request to the host, which stamps the OAuth bearer server-side before sending (the
+    /// plugin itself never sees or holds the token, per operating law #2 — same guarantee the endorse
+    /// flow already proved).
+    ///
+    /// <para>Read-path law: NEVER throws. Offline / non-2xx / GraphQL <c>errors</c> body / malformed JSON
+    /// / timeout all degrade to <see cref="CatalogPage.Empty"/> — a broken browse must never crash the
+    /// storefront view, only show it empty. Adult content is excluded server-side on every query
+    /// (<see cref="CatalogQueryBuilder"/> always emits the filter; this method never bypasses it).</para>
+    /// </summary>
+    public async Task<CatalogPage> BrowseCatalogAsync(CatalogQuery query)
+    {
+        try
+        {
+            var built = CatalogQueryBuilder.Build(query);
+            var body = JsonSerializer.Serialize(new { query = built.Document, variables = built.Variables });
+
+            using var res = await SendAsync(HttpMethod.Post, $"{Base}/v2/graphql", body);
+            if (!res.IsSuccessStatusCode) return CatalogPage.Empty;
+
+            using var doc = await ParseAsync(res);
+            return MapBrowsePage(doc.RootElement, query.GameDomain);
+        }
+        catch (HttpRequestException) { /* offline / DNS / TLS */ }
+        catch (JsonException) { /* malformed body */ }
+        catch (OperationCanceledException) { /* timeout / cancellation */ }
+        return CatalogPage.Empty;
     }
 
     /// <summary>

@@ -192,3 +192,47 @@ public class CatalogPageMappingTests
         Assert.Equal(0, Map("""{ "data": { } }""").TotalCount);
     }
 }
+
+// End-to-end IModCatalogBrowse tests — join CatalogQueryBuilder.Build + the shared SendAsync transport +
+// MapBrowsePage. CaptureHost / FailingHost live in CaptureHost.cs (extracted from NexusCatalogTests so
+// both suites share one stub instead of duplicating it).
+public class BrowseCatalogAsyncTests
+{
+    [Fact]
+    public async Task Browse_posts_the_built_document_and_returns_a_mapped_page()
+    {
+        var host = new CaptureHost(); // returns a canned empty-nodes ModPage body
+        var src = new NexusModSource(host);
+        var page = await ((IModCatalogBrowse)src).BrowseCatalogAsync(
+            new CatalogQuery("palworld", Sort: CatalogSort.MostDownloaded, Category: "Gameplay"));
+
+        Assert.NotNull(host.LastBody);
+        // The sort + category tokens prove the request rode CatalogQueryBuilder's document, not some
+        // other hand-rolled query.
+        Assert.Contains("sort: [{ downloads: { direction: DESC } }]", host.LastBody);
+        Assert.Contains("categoryName: { value: $category, op: EQUALS }", host.LastBody);
+        // Adult exclusion travels on every catalog path, browse included.
+        Assert.Contains("adultContent: { value: false, op: EQUALS }", host.LastBody);
+        Assert.NotNull(page);
+    }
+
+    [Fact]
+    public async Task Browse_never_throws_on_a_failed_request()
+    {
+        var src = new NexusModSource(new FailingHost()); // transport throws HttpRequestException
+        var page = await ((IModCatalogBrowse)src).BrowseCatalogAsync(new CatalogQuery("palworld"));
+        Assert.Empty(page.Hits);
+        Assert.Equal(0, page.TotalCount);
+    }
+
+    [Fact]
+    public async Task Search_and_catalog_paths_are_unaffected()
+    {
+        // The old interfaces still work — an older host may only know about them, and IModCatalogBrowse
+        // must be purely additive.
+        var host = new CaptureHost();
+        var src = new NexusModSource(host);
+        _ = await ((IModCatalog)src).SearchCatalogAsync("palworld", "minimap");
+        Assert.Contains("adultContent", host.LastBody!);
+    }
+}

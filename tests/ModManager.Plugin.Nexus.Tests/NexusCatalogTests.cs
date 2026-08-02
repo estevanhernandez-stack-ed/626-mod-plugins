@@ -1,4 +1,3 @@
-using System.Net;
 using ModManager.Plugins.Abstractions;
 
 namespace ModManager.Plugin.Nexus.Tests;
@@ -11,30 +10,10 @@ namespace ModManager.Plugin.Nexus.Tests;
 // `adultContent: { value: false, op: EQUALS }` on skyrimspecialedition dropped totalCount 3974 -> 898
 // and every returned node reported adultContent=false. See task-2-report.md for the introspection +
 // before/after evidence.
+//
+// CaptureHost lives in CaptureHost.cs — shared with Task 4's BrowseCatalogAsyncTests.
 public class NexusCatalogTests
 {
-    // Captures the outbound GraphQL body so we can assert the adult filter is present.
-    private sealed class CaptureHost : IPluginHostServices
-    {
-        public string? LastBody;
-        public void AddModSource(IModSource s) { }
-#pragma warning disable CS0618
-        public string? GetCredential(string key) => null;
-#pragma warning restore CS0618
-        public HttpClient HttpClient { get; }
-        public string AppVersion => "0.12.0";
-        public CaptureHost() => HttpClient = new HttpClient(new Handler(this));
-        private sealed class Handler(CaptureHost h) : HttpMessageHandler
-        {
-            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken c)
-            {
-                if (r.Content is not null) h.LastBody = await r.Content.ReadAsStringAsync(c);
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                    { Content = new StringContent("{\"data\":{\"mods\":{\"nodes\":[]}}}") };
-            }
-        }
-    }
-
     [Fact]
     public async Task SearchCatalog_query_excludes_adult_content()
     {
