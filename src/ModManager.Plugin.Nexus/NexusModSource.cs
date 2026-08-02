@@ -608,16 +608,19 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IM
             || !data.TryGetProperty("mods", out var mods) || mods.ValueKind != JsonValueKind.Object)
             return CatalogPage.Empty;
 
+        // TryGetInt32, not GetInt32: a JSON number that doesn't fit an Int32 (or isn't integral) throws
+        // FormatException, which is NOT in BrowseCatalogAsync's catch list — that would break the
+        // never-throws read-path law on a malformed/oversized response.
         var total = mods.TryGetProperty("totalCount", out var tc) && tc.ValueKind == JsonValueKind.Number
-            ? tc.GetInt32() : 0;
+            && tc.TryGetInt32(out var totalValue) ? totalValue : 0;
 
         var categories = new List<CatalogCategory>();
         if (mods.TryGetProperty("facetsData", out var facets) && facets.ValueKind == JsonValueKind.Object
             && facets.TryGetProperty("categoryName", out var cats) && cats.ValueKind == JsonValueKind.Object)
         {
             foreach (var c in cats.EnumerateObject())
-                if (c.Value.ValueKind == JsonValueKind.Number)
-                    categories.Add(new CatalogCategory(c.Name, c.Value.GetInt32()));
+                if (c.Value.ValueKind == JsonValueKind.Number && c.Value.TryGetInt32(out var count))
+                    categories.Add(new CatalogCategory(c.Name, count));
             categories.Sort((a, b) => b.Count.CompareTo(a.Count));
         }
 
@@ -745,11 +748,17 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IM
     private static string? Str(JsonElement obj, string name)
         => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String ? Z(el.GetString()) : null;
 
+    // TryGet*, not Get*: a Number that doesn't fit the target type (or isn't integral) throws
+    // FormatException, and the read paths that call these only catch Http/Json/Cancellation — so an
+    // out-of-range count in a malformed response would escape as an unhandled exception. "Typed-wrong
+    // -> null" has to mean out-of-range too.
     private static int? Int(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number ? el.GetInt32() : null;
+        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number
+           && el.TryGetInt32(out var v) ? v : null;
 
     private static long? Long(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number ? el.GetInt64() : null;
+        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number
+           && el.TryGetInt64(out var v) ? v : null;
 
     private static bool? BoolN(JsonElement obj, string name)
         => obj.TryGetProperty(name, out var el)
