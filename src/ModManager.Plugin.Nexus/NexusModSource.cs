@@ -24,7 +24,7 @@ namespace ModManager.Plugin.Nexus;
 /// <c>host.GetCredential("nexus")</c> lookup, attached to that one request and discarded — same as
 /// before this migration.</para>
 /// </summary>
-public sealed class NexusModSource : IModSource, IModTextSearch
+public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog
 {
     /// <summary>The Nexus v1 API base. Same host Core's <c>NexusRequests.Base</c> targets.</summary>
     private const string Base = "https://api.nexusmods.com";
@@ -432,6 +432,98 @@ public sealed class NexusModSource : IModSource, IModTextSearch
         catch (JsonException) { /* malformed response body */ }
         catch (OperationCanceledException) { /* HttpClient timeout / cancellation (TaskCanceledException derives from this) */ }
         return Array.Empty<SourceSearchHit>();
+    }
+
+    /// <summary>
+    /// The GraphQL v2 catalog-search document — the same mods-search shape as <see cref="SearchQuery"/>
+    /// plus a server-side adult-content exclusion. The <c>adultContent: { value: false, op: EQUALS }</c>
+    /// filter was LIVE-VERIFIED against <c>api.nexusmods.com/v2/graphql</c> on 2026-08-02: introspection
+    /// confirmed <c>ModsFilter.adultContent</c> takes a <c>BooleanFilterValue { value: Boolean!, op:
+    /// FilterComparisonOperator }</c>, and running the filter on <c>skyrimspecialedition</c> dropped
+    /// <c>totalCount</c> 3974 → 898 with every returned node reporting <c>adultContent=false</c> — the
+    /// exclusion happens on the SERVER, so the launcher never receives (and never has to age-gate) adult
+    /// mods. Guessing the field here would be silently ignored and return UNFILTERED results, so the token
+    /// is pinned by a test (<c>NexusCatalogTests</c>).
+    ///
+    /// <para>Same variables form as <see cref="SearchQuery"/> — the user text + domain ride as JSON
+    /// variable values, never spliced into the document.</para>
+    /// </summary>
+    private const string CatalogQuery =
+        "query Catalog($name: String!, $domain: String!) { mods(filter: { name: { value: $name, op: WILDCARD }, gameDomainName: { value: $domain, op: EQUALS }, adultContent: { value: false, op: EQUALS } }, count: 10) { nodes { modId name summary author endorsements game { domainName } } } }";
+
+    /// <summary>
+    /// Catalog browse for in-app discovery: <c>POST /v2/graphql</c> with the adult-excluded
+    /// <see cref="CatalogQuery"/> document. Identical transport (<see cref="SendAsync"/>) and node→hit
+    /// mapping (<see cref="MapSearchNodes"/>) to <see cref="SearchAsync"/> — the ONLY difference is the
+    /// query document carries the server-side adult filter, so the returned <see cref="SourceSearchHit"/>
+    /// list is adult-free without any client-side scrub.
+    ///
+    /// <para>Distinct from <see cref="SearchAsync"/> (IModTextSearch), which stays UNFILTERED so it can
+    /// identify the user's own already-downloaded files. Read-path law: best-effort, NEVER throws —
+    /// offline / timeout / non-2xx / GraphQL <c>errors</c> body / malformed JSON / empty nodes all yield
+    /// an empty list (mirrors <see cref="SearchAsync"/>).</para>
+    /// </summary>
+    public async Task<IReadOnlyList<SourceSearchHit>> SearchCatalogAsync(string gameDomain, string query)
+    {
+        try
+        {
+            var body = JsonSerializer.Serialize(new
+            {
+                query = CatalogQuery,
+                variables = new { name = query, domain = gameDomain },
+            });
+
+            using var res = await SendAsync(HttpMethod.Post, $"{Base}/v2/graphql", body);
+            if (!res.IsSuccessStatusCode) return Array.Empty<SourceSearchHit>();
+
+            using var doc = await ParseAsync(res);
+            return MapSearchNodes(doc.RootElement, gameDomain);
+        }
+        catch (HttpRequestException) { /* offline / DNS / TLS — catalog is best-effort */ }
+        catch (JsonException) { /* malformed response body */ }
+        catch (OperationCanceledException) { /* HttpClient timeout / cancellation (TaskCanceledException derives from this) */ }
+        return Array.Empty<SourceSearchHit>();
+    }
+
+    /// <summary>
+    /// Map a GraphQL v2 mods-search response root (<c>{ data: { mods: { nodes: [...] } } }</c>) onto the
+    /// <see cref="SourceSearchHit"/> list. Shared by the catalog path; mirrors the inline walk in
+    /// <see cref="SearchAsync"/> exactly (that inline copy is left byte-for-byte to keep the loose-identify
+    /// path provably untouched). Any missing link in the shape yields an empty list; per-node shape guards
+    /// SKIP (never abort); the hit's domain prefers the response's <c>game.domainName</c> and falls back to
+    /// the requested domain; the page URL is derived (the v2 schema exposes no page-url field).
+    /// </summary>
+    private static IReadOnlyList<SourceSearchHit> MapSearchNodes(JsonElement root, string gameDomain)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty("mods", out var mods) || mods.ValueKind != JsonValueKind.Object
+            || !mods.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+            return Array.Empty<SourceSearchHit>();
+
+        var hits = new List<SourceSearchHit>();
+        foreach (var node in nodes.EnumerateArray())
+        {
+            if (node.ValueKind != JsonValueKind.Object) continue;
+            var modId = Int(node, "modId");
+            var name = Str(node, "name");
+            if (modId is null || name is null) continue; // per-node guards SKIP, never abort
+
+            string? domain = null;
+            if (node.TryGetProperty("game", out var game) && game.ValueKind == JsonValueKind.Object)
+                domain = Str(game, "domainName");
+            domain ??= gameDomain;
+
+            hits.Add(new SourceSearchHit(
+                GameDomain: domain,
+                ModId: modId.Value,
+                Name: name,
+                Author: Str(node, "author"),
+                Summary: Str(node, "summary"),
+                EndorsementCount: Int(node, "endorsements"),
+                Url: $"https://www.nexusmods.com/{domain}/mods/{modId.Value}"));
+        }
+        return hits;
     }
 
     /// <summary>
