@@ -104,7 +104,7 @@ jobs:
           VERSION="${{ steps.ver.outputs.version }}"
           gh release create "${TAG}" \
             --title "Nexus plugin ${VERSION}" \
-            --notes "Nexus Mods plugin ${VERSION} — built against ModManager.Plugins.Abstractions 0.12.0 (adds IModCatalog: adult-excluded catalog search for in-app discovery, on top of 0.11.0's host-authorized transport; requires launcher >= 0.12.0)." \
+            --notes "Nexus Mods plugin ${VERSION} — built against ModManager.Plugins.Abstractions 0.13.0 (adds IModCatalogBrowse: sort views, category filter, paging, and per-user state — installed / endorsed / update-available — for the in-app storefront, on top of 0.12.0's adult-excluded catalog search and 0.11.0's host-authorized transport; requires launcher >= 0.13.0)." \
             --latest \
             staging/ModManager.Plugin.Nexus.dll \
             staging/ModManager.Plugin.Nexus.dll.sig \
