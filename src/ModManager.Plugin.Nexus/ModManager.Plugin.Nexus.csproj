@@ -2,12 +2,20 @@
   <!-- Loaded by the launcher host from a signed dll on disk; references ONLY the Abstractions
        contract package (+ BCL) — never ModManager.Core. -->
   <ItemGroup>
-    <!-- 0.12.0 carries IModCatalog (adult-excluded catalog search for in-app discovery) alongside
-         0.11.0's IAuthorizedSend (host-authorized transport — the plugin never touches a credential;
-         the host sends the request with the OAuth bearer attached). Published by the launcher release
-         pipeline; until that release ships, restore needs a local pack of the contract
-         (dotnet pack ModManager.Plugins.Abstractions -p:Version=0.12.0 -o ./local-nuget,
+    <!-- 0.13.0 carries IModCatalogBrowse (rich storefront browse — sort views, category filter, paging,
+         facets, per-user viewer* state) alongside 0.12.0's IModCatalog and 0.11.0's IAuthorizedSend
+         (host-authorized transport — the plugin never touches a credential; the host sends the request
+         with the OAuth bearer attached). Published by the launcher release pipeline; until that release
+         ships, restore needs a local pack of the contract
+         (dotnet pack ModManager.Plugins.Abstractions -p:Version=0.13.0 -o ./local-nuget,
          see nuget.config's local-oauth-dev source). -->
-    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.12.0" />
+    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.13.0" />
+  </ItemGroup>
+  <!-- CatalogQueryBuilder is internal (pure query-shape logic, not part of the plugin's ABI surface) but
+       its exact GraphQL tokens are pinned by unit tests in the test assembly. -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>ModManager.Plugin.Nexus.Tests</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 </Project>
