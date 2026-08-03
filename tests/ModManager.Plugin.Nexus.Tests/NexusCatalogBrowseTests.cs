@@ -118,7 +118,7 @@ public class CatalogPageMappingTests
         "totalCount": 2727,
         "facetsData": { "categoryName": { "Gameplay": 1238, "Pals": 359, "Visuals": 239 } },
         "nodes": [
-          { "modId": 577, "name": "MapUnlocker", "summary": "Unlocks the map.", "author": "W1ns",
+          { "modId": 577, "uid": "26040386716225", "gameId": 6063, "name": "MapUnlocker", "summary": "Unlocks the map.", "author": "W1ns",
             "endorsements": 8930, "downloads": 500000, "version": "1.2", "fileSize": 1024,
             "updatedAt": "2026-01-22T10:04:07Z",
             "thumbnailUrl": "https://staticdelivery.nexusmods.com/mods/6063/images/thumbnails/x.png",
@@ -150,6 +150,12 @@ public class CatalogPageMappingTests
     {
         var hit = Assert.Single(Map(Json).Hits);
         Assert.Equal(577, hit.ModId);
+        // uid + gameId are what make a card ACTIONABLE: uid keys the endorse/track mutations and the
+        // detail query takes a numeric gameId. The browse document requested both while the mapper
+        // silently dropped them, so every card looked clickable and did nothing — a document-text
+        // assertion cannot catch that, only a mapping assertion can.
+        Assert.Equal("26040386716225", hit.Uid);
+        Assert.Equal(6063, hit.GameId);
         Assert.Equal("MapUnlocker", hit.Name);
         Assert.Equal(8930, hit.EndorsementCount);
         Assert.Equal(500000, hit.DownloadCount);
