@@ -24,8 +24,20 @@ internal static class CatalogQueryBuilder
 
     // The node selection — card fields + per-user viewer state. viewer* return null (not an error) when
     // the request is unauthenticated, so they are always safe to request.
+    //
+    // Phase 2: also requests uid + gameId (init-only additions to SourceSearchHit) — a card needs both
+    // to open the detail dialog (BuildDetail below takes a numeric gameId, not a domain) and to act on
+    // the mod (endorse/track key off uid, never modId). This is the ONLY change this task makes to the
+    // browse document; SearchAsync/SearchCatalogAsync's node selections are untouched.
+    //
+    // NOTE: unlike the detail-query fields below, a flat top-level `gameId` on the Mod node was NOT one
+    // of the tokens in the plan's "Live-verified GraphQL facts" list — it is inferred by symmetry with
+    // the already-verified flat `modId`/`uid`. If the server rejects or silently omits it, the mapper's
+    // tolerant Int() reader degrades SourceSearchHit.GameId to null (never throws) and only the
+    // detail/action affordances that need it go dark — the storefront itself is unaffected. Worth a live
+    // smoke check before shipping the card-click wiring (Task 6).
     private const string NodeFields =
-        "modId name summary author endorsements downloads version fileSize updatedAt thumbnailUrl " +
+        "modId uid gameId name summary author endorsements downloads version fileSize updatedAt thumbnailUrl " +
         "modCategory { name } game { domainName } " +
         "viewerDownloaded viewerEndorsed viewerUpdateAvailable viewerTracked";
 
@@ -87,4 +99,45 @@ internal static class CatalogQueryBuilder
         CatalogSort.RecentlyAdded => "sort: [{ createdAt: { direction: DESC } }]",
         _ => "sort: [{ endorsements: { direction: DESC } }]",
     };
+
+    // The detail node selection — LIVE-VERIFIED against api.nexusmods.com/v2/graphql on 2026-08-03
+    // (palworld modId 577): modId uid name version author summary adultContent endorsements downloads
+    // updatedAt pictureUrl thumbnailLargeUrl modCategory { name } uploader { name memberId } viewer*
+    // description. modRequirements.nexusRequirements.nodes is FLAT (no nested modRequired object) —
+    // { modId modName notes url externalRequirement } — and dlcRequirements is a single
+    // ModRequirementsDlc, never a paged nodes list.
+    // NOTE: `game { domainName }` is NOT in the plan's live-verified field list either, but it is
+    // requested here for the same reason as browse's flat `gameId` above: GetModDetailAsync(gameId,
+    // modId) carries no domain string at all, and the detail response is otherwise domain-less, so the
+    // mod's own page URL has no other source. `game { domainName }` is the exact sub-selection already
+    // PROVEN live on the same `Mod` type by the browse query (CatalogQueryBuilder.Build) — asking the
+    // detail query for the identical field on the identical type carries far less risk than a novel
+    // field. If it's ever missing, MapDetail degrades Url to null rather than guessing (never throws).
+    private const string DetailFields =
+        "modId uid name version author summary description adultContent " +
+        "endorsements downloads updatedAt pictureUrl thumbnailLargeUrl " +
+        "modCategory { name } uploader { name memberId } game { domainName } " +
+        "viewerEndorsed viewerTracked viewerDownloaded " +
+        "modRequirements { " +
+        "nexusRequirements { totalCount nodes { modId modName notes url externalRequirement } } " +
+        "dlcRequirements { gameExpansion notes } " +
+        "}";
+
+    /// <summary>
+    /// Builds the single-mod detail document. <b>Both <c>$modId</c> and <c>$gameId</c> are declared
+    /// <c>ID!</c>, NOT <c>Int!</c></b> — LIVE-VERIFIED 2026-08-03: declaring <c>Int!</c> is rejected by
+    /// the server with <i>"Type mismatch on variable $m and argument modId (Int! / ID!)"</i>. Both
+    /// values still ride as JSON-numeric variables (GraphQL's <c>ID</c> scalar accepts a number or a
+    /// string on the wire); only the declared TYPE token in the document text changes.
+    /// <paramref name="gameId"/> is the NUMERIC Nexus game id, not the domain slug — the <c>mod(...)</c>
+    /// query takes an id, unlike every other query in this file which takes <c>gameDomainName</c>.
+    /// </summary>
+    internal static Built BuildDetail(int gameId, int modId)
+    {
+        var vars = new Dictionary<string, object?> { ["modId"] = modId, ["gameId"] = gameId };
+        var doc =
+            "query Detail($modId: ID!, $gameId: ID!) { " +
+            $"mod(modId: $modId, gameId: $gameId) {{ {DetailFields} }} }}";
+        return new Built(doc, vars);
+    }
 }

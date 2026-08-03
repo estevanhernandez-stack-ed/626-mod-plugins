@@ -24,7 +24,7 @@ namespace ModManager.Plugin.Nexus;
 /// <c>host.GetCredential("nexus")</c> lookup, attached to that one request and discarded — same as
 /// before this migration.</para>
 /// </summary>
-public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IModCatalogBrowse
+public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IModCatalogBrowse, IModCatalogDetail
 {
     /// <summary>The Nexus v1 API base. Same host Core's <c>NexusRequests.Base</c> targets.</summary>
     private const string Base = "https://api.nexusmods.com";
@@ -668,6 +668,138 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IM
         return new CatalogPage(hits, total, categories);
     }
 
+    /// <summary>
+    /// Phase 2 single-mod detail: one GraphQL call built by <see cref="CatalogQueryBuilder.BuildDetail"/>
+    /// and mapped by <see cref="MapDetail"/>. Routed through the SAME shared <see cref="SendAsync"/>
+    /// transport as every other call on this class — that is what makes the <c>viewer*</c> fields
+    /// populate for the signed-in user (mirrors <see cref="BrowseCatalogAsync"/>'s reasoning).
+    ///
+    /// <para>Read-path law: NEVER throws. Offline / non-2xx / GraphQL <c>errors</c> body / malformed
+    /// JSON / <c>{"data":{"mod":null}}</c> (unknown/removed mod) / timeout all degrade to <c>null</c> —
+    /// a broken detail fetch must never crash the dialog, only show a failure state.</para>
+    /// </summary>
+    public async Task<CatalogDetail?> GetModDetailAsync(int gameId, int modId)
+    {
+        try
+        {
+            var built = CatalogQueryBuilder.BuildDetail(gameId, modId);
+            var body = JsonSerializer.Serialize(new { query = built.Document, variables = built.Variables });
+
+            using var res = await SendAsync(HttpMethod.Post, $"{Base}/v2/graphql", body);
+            if (!res.IsSuccessStatusCode) return null;
+
+            using var doc = await ParseAsync(res);
+            return MapDetail(doc.RootElement);
+        }
+        catch (HttpRequestException) { /* offline / DNS / TLS */ }
+        catch (JsonException) { /* malformed body */ }
+        catch (OperationCanceledException) { /* timeout / cancellation */ }
+        return null;
+    }
+
+    /// <summary>Test seam for <see cref="MapDetail"/> (the mapper is pure; this keeps the test from
+    /// needing HTTP).</summary>
+    internal static CatalogDetail? MapDetailForTests(JsonElement root)
+        => MapDetail(root);
+
+    /// <summary>
+    /// Map a Phase 2 detail response (<c>{ data: { mod: {...} } }</c>) onto a <see cref="CatalogDetail"/>.
+    /// Defensive at every level, mirroring <see cref="MapBrowsePage"/>'s shape-guard style: a
+    /// missing/renamed/wrong-kind field anywhere yields a null property, and <c>{"data":{"mod":null}}</c>
+    /// (unknown/removed mod — a valid, non-error response) yields null overall — NEVER a throw.
+    ///
+    /// <para><c>DescriptionRaw</c> is passed through completely untouched (BBCode + HTML mixed) — the
+    /// plugin never attempts to clean it; that conversion is a Core concern
+    /// (<c>ModManager.Core.Nexus.ModDescriptionText</c>).</para>
+    ///
+    /// <para>Requirements come off <c>modRequirements.nexusRequirements.nodes</c>, which is FLAT (no
+    /// nested <c>modRequired</c> object). A requirement can be EXTERNAL: live data returns
+    /// <c>modId "0"</c> (a STRING in this position, read via <see cref="StrAny"/> then parsed) with
+    /// <c>externalRequirement: true</c> and an off-site <c>url</c> — mapped to <c>ModId = null</c>,
+    /// <c>External = true</c>, keeping <c>Url</c>. <c>dlcRequirements</c> is a single object (never a
+    /// paged list) and carries no per-mod identity, so it has no corresponding <see cref="CatalogRequirement"/>
+    /// row in this contract — it is requested (see <see cref="CatalogQueryBuilder.BuildDetail"/>) but not
+    /// mapped, since <see cref="CatalogDetail"/> has no field for it.</para>
+    ///
+    /// <para><c>Url</c> is built from <c>game.domainName</c> read off the SAME response
+    /// (<see cref="CatalogQueryBuilder.BuildDetail"/> requests it) — <see cref="GetModDetailAsync"/>'s
+    /// frozen signature carries only a numeric <c>gameId</c>, never a domain slug, so there is no other
+    /// source. A missing domain degrades <c>Url</c> to null rather than guessing.</para>
+    /// </summary>
+    private static CatalogDetail? MapDetail(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty("mod", out var mod) || mod.ValueKind != JsonValueKind.Object)
+            return null; // covers missing/malformed shape AND the valid "mod: null" (not found) response
+
+        var modId = Int(mod, "modId");
+        var uid = Str(mod, "uid");
+        var name = Str(mod, "name");
+        if (modId is null || uid is null || name is null) return null; // the contract's non-null fields
+
+        string? category = null;
+        if (mod.TryGetProperty("modCategory", out var mc) && mc.ValueKind == JsonValueKind.Object)
+            category = Str(mc, "name");
+
+        string? uploader = null;
+        if (mod.TryGetProperty("uploader", out var up) && up.ValueKind == JsonValueKind.Object)
+            uploader = Str(up, "name");
+
+        string? domain = null;
+        if (mod.TryGetProperty("game", out var game) && game.ValueKind == JsonValueKind.Object)
+            domain = Str(game, "domainName");
+
+        var requirements = new List<CatalogRequirement>();
+        if (mod.TryGetProperty("modRequirements", out var mr) && mr.ValueKind == JsonValueKind.Object
+            && mr.TryGetProperty("nexusRequirements", out var nr) && nr.ValueKind == JsonValueKind.Object
+            && nr.TryGetProperty("nodes", out var reqNodes) && reqNodes.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var node in reqNodes.EnumerateArray())
+            {
+                if (node.ValueKind != JsonValueKind.Object) continue;
+                var reqName = Str(node, "modName");
+                if (reqName is null) continue; // per-node guard SKIPs, never aborts the whole list
+
+                var external = BoolN(node, "externalRequirement") ?? false;
+                // modId arrives as a STRING in this position (live-verified: "0" for external
+                // requirements). "0" (or any non-numeric/absent value) maps to ModId = null.
+                var reqModIdRaw = StrAny(node, "modId");
+                int? reqModId = !external && reqModIdRaw is not null
+                    && int.TryParse(reqModIdRaw, out var parsed) && parsed != 0
+                    ? parsed
+                    : null;
+
+                requirements.Add(new CatalogRequirement(
+                    Name: reqName,
+                    ModId: reqModId,
+                    Url: Str(node, "url"),
+                    Notes: Str(node, "notes"),
+                    External: external));
+            }
+        }
+
+        return new CatalogDetail(
+            ModId: modId.Value,
+            Uid: uid,
+            Name: name,
+            Author: Str(mod, "author"),
+            Uploader: uploader,
+            Version: Str(mod, "version"),
+            Summary: Str(mod, "summary"),
+            DescriptionRaw: Str(mod, "description"),
+            ImageUrl: Str(mod, "pictureUrl") ?? Str(mod, "thumbnailLargeUrl"),
+            Category: category,
+            EndorsementCount: Int(mod, "endorsements"),
+            DownloadCount: Int(mod, "downloads"),
+            UpdatedAt: Date(mod, "updatedAt"),
+            Url: domain is not null ? $"https://www.nexusmods.com/{domain}/mods/{modId.Value}" : null,
+            ViewerEndorsed: BoolN(mod, "viewerEndorsed"),
+            ViewerTracked: BoolN(mod, "viewerTracked"),
+            ViewerDownloaded: BoolN(mod, "viewerDownloaded"),
+            Requirements: requirements);
+    }
+
     /// <summary>Parse an ISO-8601 date/time string property; missing, wrong-kind, or unparsable all yield
     /// null rather than throw (no existing date helper in this file to reuse).</summary>
     private static DateTimeOffset? Date(JsonElement obj, string name)
@@ -747,6 +879,21 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IM
 
     private static string? Str(JsonElement obj, string name)
         => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String ? Z(el.GetString()) : null;
+
+    /// <summary>Like <see cref="Str"/> but also accepts a JSON Number, stringified via
+    /// <c>GetRawText()</c> — used ONLY for <c>ModRequirement.modId</c>, which live data shows arriving as
+    /// a STRING (GraphQL's <c>ID</c> scalar), but is read defensively in case a differently-typed server
+    /// response ever sends it as a number instead. Any other kind (object/array/null/bool) yields null.</summary>
+    private static string? StrAny(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out var el)) return null;
+        return el.ValueKind switch
+        {
+            JsonValueKind.String => Z(el.GetString()),
+            JsonValueKind.Number => el.GetRawText(),
+            _ => null,
+        };
+    }
 
     // TryGet*, not Get*: a Number that doesn't fit the target type (or isn't integral) throws
     // FormatException, and the read paths that call these only catch Http/Json/Cancellation — so an

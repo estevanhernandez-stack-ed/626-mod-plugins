@@ -23,7 +23,7 @@
        so the plugin's "Abstractions-only" boundary is enforced by the test project too. -->
   <ItemGroup>
     <ProjectReference Include="..\..\src\ModManager.Plugin.Nexus\ModManager.Plugin.Nexus.csproj" />
-    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.13.0" />
+    <PackageReference Include="ModManager.Plugins.Abstractions" Version="0.14.0" />
   </ItemGroup>
 
 </Project>
