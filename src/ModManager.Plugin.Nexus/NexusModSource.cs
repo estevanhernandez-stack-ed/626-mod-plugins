@@ -24,7 +24,7 @@ namespace ModManager.Plugin.Nexus;
 /// <c>host.GetCredential("nexus")</c> lookup, attached to that one request and discarded — same as
 /// before this migration.</para>
 /// </summary>
-public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IModCatalogBrowse, IModCatalogDetail
+public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IModCatalogBrowse, IModCatalogDetail, IModCatalogActions
 {
     /// <summary>The Nexus v1 API base. Same host Core's <c>NexusRequests.Base</c> targets.</summary>
     private const string Base = "https://api.nexusmods.com";
@@ -804,6 +804,100 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IM
     /// null rather than throw (no existing date helper in this file to reuse).</summary>
     private static DateTimeOffset? Date(JsonElement obj, string name)
         => Str(obj, name) is { } s && DateTimeOffset.TryParse(s, out var d) ? d : null;
+
+    // --- IModCatalogActions: the four Phase 2 write mutations (endorse/abstain/track/untrack) ---
+    //
+    // These are the ONLY write paths this catalog surface exposes, and they mutate the signed-in user's
+    // real Nexus account (createModEndorsement / abstainFromModEndorsement / trackMod / untrackMod all
+    // key off whoever's OAuth bearer rides the request). A caller — the launcher's endorse/track button —
+    // must only ever invoke these in direct response to an explicit user click; never from a background
+    // sync, a refresh sweep, or (never, ever) a test against the live API.
+    //
+    // Distinct from IModSource.SetEndorsedAsync(SourceModRef, bool) above (the existing v1 REST
+    // endorse/abstain the scan-time flow already uses) — that overload resolves on its SourceModRef
+    // parameter and is completely untouched by this addition. This pair is the GraphQL v2 catalog action,
+    // keyed by uid (CatalogDetail.Uid / SourceSearchHit.Uid — see the trap note below), reachable only
+    // from the in-app mod detail dialog.
+    //
+    // ⚠ TRAP, live-verified 2026-08-03 (see the plan's "Live-verified GraphQL facts" — do NOT re-derive):
+    // endorse/abstain declare `$uid: String!`; track/untrack declare `$uid: ID!`. The pair is NOT
+    // symmetric. Getting it backwards is rejected server-side, and because this write path never throws
+    // (below), a wrong type surfaces only as "the button silently does nothing" — no exception, no log,
+    // just a stuck heart/bookmark. Both mutation consts below are pinned by
+    // NexusCatalogActionsTests.CatalogActionsDocumentShapeTests, asserting the type present AND its
+    // opposite absent, so a future edit that swaps them fails loudly instead of shipping silent.
+    //
+    // ⚠ The mod key is `uid`, NOT `modId` — a distinct large numeric string (modId 4733 -> uid
+    // "26040386720381", live-verified). It always rides as a JSON variable value; it is never spliced
+    // into the document text.
+
+    private const string EndorseMutation =
+        "mutation Endorse($uid: String!) { createModEndorsement(modUid: $uid) { success } }";
+    private const string AbstainMutation =
+        "mutation Abstain($uid: String!) { abstainFromModEndorsement(modUid: $uid) { success } }";
+    private const string TrackMutation =
+        "mutation Track($uid: ID!) { trackMod(modUid: $uid) { success } }";
+    private const string UntrackMutation =
+        "mutation Untrack($uid: ID!) { untrackMod(modUid: $uid) { success } }";
+
+    /// <summary>
+    /// Endorse (or abstain — un-endorse) a mod by its GraphQL <c>uid</c>, on behalf of the signed-in user.
+    /// Routed through the SAME shared <see cref="SendAsync"/> transport as every other call on this
+    /// class, so when the host implements <see cref="IAuthorizedSend"/> the OAuth bearer attaches
+    /// server-side — that bearer is what makes the mutation land on the caller's own account rather than
+    /// failing anonymous (operating law #2: the plugin itself never sees or holds the token).
+    ///
+    /// <para>Write-path law: NEVER throws. A failing transport, a non-2xx, a GraphQL <c>errors</c> body, a
+    /// missing/malformed <c>createModEndorsement</c>/<c>abstainFromModEndorsement</c> payload, or an
+    /// explicit <c>success: false</c> all collapse to <c>false</c>. The caller owns the optimistic-UI
+    /// revert on <c>false</c> — this method never surfaces a reason, only a bool.</para>
+    /// </summary>
+    public Task<bool> SetEndorsedAsync(string modUid, bool endorsed)
+        => SendActionMutationAsync(
+            endorsed ? EndorseMutation : AbstainMutation,
+            modUid,
+            endorsed ? "createModEndorsement" : "abstainFromModEndorsement");
+
+    /// <summary>
+    /// Track (or untrack) a mod by its GraphQL <c>uid</c>, on behalf of the signed-in user. Same
+    /// real-account, host-authorized-transport, never-throws contract as
+    /// <see cref="SetEndorsedAsync(string, bool)"/> above — see that doc for the full rationale.
+    /// </summary>
+    public Task<bool> SetTrackedAsync(string modUid, bool tracked)
+        => SendActionMutationAsync(
+            tracked ? TrackMutation : UntrackMutation,
+            modUid,
+            tracked ? "trackMod" : "untrackMod");
+
+    /// <summary>
+    /// Shared sender for the four action mutations: POSTs <paramref name="document"/> with
+    /// <c>{ "uid": modUid }</c> as the sole JSON variable (never spliced into the document text) through
+    /// <see cref="SendAsync"/>, then reads <c>data.&lt;payloadField&gt;.success</c>. Write-path law: NEVER
+    /// throws — every failure mode (offline transport, non-2xx, GraphQL <c>errors</c> body, malformed
+    /// JSON, a missing payload object, or an absent/false <c>success</c>) collapses to <c>false</c>.
+    /// </summary>
+    private async Task<bool> SendActionMutationAsync(string document, string modUid, string payloadField)
+    {
+        try
+        {
+            var body = JsonSerializer.Serialize(new { query = document, variables = new { uid = modUid } });
+            using var res = await SendAsync(HttpMethod.Post, $"{Base}/v2/graphql", body);
+            if (!res.IsSuccessStatusCode) return false;
+
+            using var doc = await ParseAsync(res);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object
+                || !data.TryGetProperty(payloadField, out var payload) || payload.ValueKind != JsonValueKind.Object)
+                return false;
+
+            return BoolN(payload, "success") ?? false;
+        }
+        catch (HttpRequestException) { /* offline / DNS / TLS */ }
+        catch (JsonException) { /* malformed body */ }
+        catch (OperationCanceledException) { /* timeout / cancellation */ }
+        return false;
+    }
 
     /// <summary>
     /// The rate-limit signal for the bulk read path: an HTTP 429 throws
