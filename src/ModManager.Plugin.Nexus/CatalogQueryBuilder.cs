@@ -104,15 +104,23 @@ internal static class CatalogQueryBuilder
     // (palworld modId 577): modId uid name version author summary adultContent endorsements downloads
     // updatedAt pictureUrl thumbnailLargeUrl modCategory { name } uploader { name memberId } viewer*
     // description. modRequirements.nexusRequirements.nodes is FLAT (no nested modRequired object) —
-    // { modId modName notes url externalRequirement } — and dlcRequirements is a single
-    // ModRequirementsDlc, never a paged nodes list.
+    // { modId modName notes url externalRequirement }.
+    //
+    // dlcRequirements is a LIST of ModRequirementsDlc, and we select ONLY `notes`. Its `gameExpansion`
+    // field returns an object type, so naming it without a sub-selection is a document-validation error
+    // ("Field must have selections") — and GraphQL rejects the ENTIRE document, so asking for it made
+    // every single detail fetch fail, not just the DLC part. This was caught by EXECUTING the document
+    // against the live API; introspecting the type's field list (which is all that was done originally)
+    // cannot reveal it. Any future addition here must be run for real before it ships.
     // NOTE: `game { domainName }` is NOT in the plan's live-verified field list either, but it is
     // requested here for the same reason as browse's flat `gameId` above: GetModDetailAsync(gameId,
     // modId) carries no domain string at all, and the detail response is otherwise domain-less, so the
-    // mod's own page URL has no other source. `game { domainName }` is the exact sub-selection already
-    // PROVEN live on the same `Mod` type by the browse query (CatalogQueryBuilder.Build) — asking the
-    // detail query for the identical field on the identical type carries far less risk than a novel
-    // field. If it's ever missing, MapDetail degrades Url to null rather than guessing (never throws).
+    // mod's own page URL has no other source. It has since been EXECUTED against the live detail query
+    // and confirmed to return `{"game":{"domainName":"palworld"}}`.
+    //
+    // Do NOT reason that an unrecognised field here would "degrade to null": an unknown or wrongly-shaped
+    // field is a document-validation error, so the server rejects the WHOLE query and the surface goes
+    // blank. There is no partial-success mode. Every field in this document must be run for real.
     private const string DetailFields =
         "modId uid name version author summary description adultContent " +
         "endorsements downloads updatedAt pictureUrl thumbnailLargeUrl " +
@@ -120,7 +128,7 @@ internal static class CatalogQueryBuilder
         "viewerEndorsed viewerTracked viewerDownloaded " +
         "modRequirements { " +
         "nexusRequirements { totalCount nodes { modId modName notes url externalRequirement } } " +
-        "dlcRequirements { gameExpansion notes } " +
+        "dlcRequirements { notes } " +
         "}";
 
     /// <summary>

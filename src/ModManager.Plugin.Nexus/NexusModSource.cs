@@ -652,6 +652,12 @@ public sealed class NexusModSource : IModSource, IModTextSearch, IModCatalog, IM
                     EndorsementCount: Int(node, "endorsements"),
                     Url: $"https://www.nexusmods.com/{domain}/mods/{modId.Value}")
                 {
+                    // Uid and GameId are what let a card ACT: uid keys the endorse/track mutations, and the
+                    // detail query takes a numeric gameId (not a domain slug). The browse document already
+                    // requests both — leaving them unmapped makes every card inert, because the detail click
+                    // handler bails on a null GameId while the card still looks clickable.
+                    Uid = Str(node, "uid"),
+                    GameId = Int(node, "gameId"),
                     ThumbnailUrl = Str(node, "thumbnailUrl"),
                     Category = category,
                     Version = Str(node, "version"),
